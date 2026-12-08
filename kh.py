@@ -1094,7 +1094,7 @@ COMMON_EMAIL_TLDS = [
     "com","net","org","gov","edu","info","biz","co",
     "sa","ae","uk","us","in","eg","jo","qa","kw","bh","om","ye","iq","lb","sy",
     "ma","tn","dz","ly","sd","mu","mr","pk","tr","de","fr","it","es","nl","ch",
-    "io","app","tech","online","store","site","me","name","mobi",
+    "io","app","tech","online","store","site","me","name","mobi","kh",
 ]
 _TLD_RE_PART = "|".join(sorted(set(COMMON_EMAIL_TLDS), key=len, reverse=True))
 
@@ -1665,7 +1665,7 @@ def crawl_company_website_deep(website_url: str, job_title: str) -> dict:
                     r"(?:street|st\b|avenue|ave\b|road|rd\b|boulevard|blvd|"
                     r"lane|ln\b|drive|dr\b|way\b|close|court|building|floor|"
                     r"suite|tower|plaza|district|zone|p\.?\s*o\.?\s*box|"
-                    r"phnom penh|siem reap|battambang|sihanoukville|kampong cham|poipet|kampot|kep|kampong chhnang|kampong speu|phnom penh city|tonle bassac|boeng keng kang|chamkar mon|daun penh|prampir makara|mean chey|russey keo|sen sok|phnom penh thom|takhmao|kandal)",
+                    r"phnom penh|siem reap|battambang|sihanoukville|kampong cham|poipet|kampot|kep|kampong chhnang|kampong speu|phnom penh city|tonle bassac|boeng keng kang|chamkar mon|daun penh|prampir makara|mean chey|russey keo|sen sok|phnom penh thom|takhmao|kandal|cambodia)",
                     full_text, re.I)
                 if addr_m:
                     result["address"] = addr_m.group(0).strip()[:250]
@@ -2016,7 +2016,7 @@ def scrape_about_contact_footer(website_url: str) -> dict:
                     r"(?:street|st\b|avenue|ave\b|road|rd\b|boulevard|blvd|"
                     r"lane|ln\b|drive|dr\b|way\b|close|court|building|floor|"
                     r"suite|tower|plaza|district|zone|p\.?\s*o\.?\s*box|"
-                    r"phnom penh|siem reap|battambang|sihanoukville|kampong cham|poipet|kampot|kep|kampong chhnang|kampong speu|phnom penh city|tonle bassac|boeng keng kang|chamkar mon|daun penh|prampir makara|mean chey|russey keo|sen sok|phnom penh thom|takhmao|kandal)",
+                    r"phnom penh|siem reap|battambang|sihanoukville|kampong cham|poipet|kampot|kep|kampong chhnang|kampong speu|phnom penh city|tonle bassac|boeng keng kang|chamkar mon|daun penh|prampir makara|mean chey|russey keo|sen sok|phnom penh thom|takhmao|kandal|cambodia)",
                     full_text, re.I)
                 if addr_m:
                     result["address"] = addr_m.group(0).strip()[:250]
@@ -2712,7 +2712,7 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
     if not salary:
         for chip in soup.select(".job-details-jobs-unified-top-card__job-insight"):
             t = chip.get_text(strip=True)
-            if re.search(r"\$|MUR|Rs\.?|SAR|salary|/yr|/hour|per month", t, re.I):
+            if re.search(r"\$|KHR|Riel|salary|/yr|/hour|per month", t, re.I):
                 salary = t; break
 
     raw_job_type      = get_job_criteria(soup, "Employment type") or workplace_type
