@@ -31,6 +31,38 @@ jobs:
           WP_BASE_URL:      ${{ secrets.WP_BASE_URL }}
           INTERNAL_BOT_KEY: ${{ secrets.INTERNAL_BOT_KEY }}
         run: python kh.py
+      - name: Validate required CSV schema
+        if: always()
+        run: |
+          python - <<'PY'
+          import csv
+          from pathlib import Path
+          expected = "Job Title|Job Type|Job Qualifications|Job Experience|Job Location|Job Field|Date Posted|Deadline|Job Description|Application|Company URL|Company Name|Company Logo|Company Industry|Company Founded|Company Type|Company Website|Company Address|Company Details|Job URL|Estimated Deadline|Salary Range".split("|")
+          for filename in ("jobs.csv", "posted_jobs.csv"):
+              path = Path(filename)
+              if not path.exists():
+                  raise SystemExit(f"Missing required output: {filename}")
+              with path.open(encoding="utf-8-sig", newline="") as handle:
+                  reader = csv.reader(handle)
+                  if next(reader, None) != expected:
+                      raise SystemExit(f"Invalid CSV schema: {filename}")
+                  count = sum(1 for row in reader if any(row))
+                  print(f"{filename}: {count} data rows")
+          PY
+
+      - name: Persist job CSV and tracker
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          for file in jobs.csv posted_jobs.csv processed_jobs.csv; do
+            if [ -f "$file" ]; then git add -f "$file"; fi
+          done
+          if ! git diff --cached --quiet; then
+            git commit -m "Persist job CSV and tracker [skip ci]"
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
       - name: Upload Excel output as artifact
         if: always()
         uses: actions/upload-artifact@v4
