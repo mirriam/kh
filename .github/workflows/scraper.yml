@@ -3,6 +3,13 @@ on:
   schedule:
     - cron: '58 1,7,13,19 * * *'
   workflow_dispatch:
+permissions:
+  contents: write
+
+concurrency:
+  group: job-publication
+  cancel-in-progress: false
+
 jobs:
   scrape:
     runs-on: ubuntu-latest
@@ -30,6 +37,8 @@ jobs:
         with:
           name: jobs-output-${{ github.run_id }}
           path: |
+            jobs.csv
+            posted_jobs.csv
             jobs_output.xlsx
             processed_jobs.csv
           retention-days: 7

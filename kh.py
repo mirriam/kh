@@ -52,7 +52,9 @@ WP_URL      = os.environ.get("WP_BASE_URL", "")
 WP_USER     = os.environ.get("WP_USERNAME", "")
 WP_PASSWORD = os.environ.get("WP_APP_PASSWORD", "")
 INTERNAL_BOT_KEY = os.environ.get("INTERNAL_BOT_KEY", "")
-WP_BASE        = WP_URL.rstrip("/")
+WP_BASE        = WP_URL.strip().rstrip("/")
+if WP_BASE and not WP_BASE.endswith("/wp-json/wp/v2"):
+    WP_BASE += "/wp-json/wp/v2"
 WP_JOBS_URL    = f"{WP_BASE}/job-listings"     # ✅
 WP_COMPANY_URL = f"{WP_BASE}/companies"        # ✅
 WP_MEDIA_URL   = f"{WP_BASE}/media"
@@ -290,12 +292,8 @@ def sanitize_text(text, is_url=False, is_email=False) -> str:
         return re.sub(r"[ \t\r\n\f\v]+", " ", text).strip()
     text = re.sub(r"#+\s*", "", text)
     text = re.sub(r"\*\*", "", text)
-    # v7: keep Arabic ranges (U+0600-U+06FF Arabic, U+0750-U+077F Arabic Supplement)
-    # so Arabic-language job descriptions aren't reduced to stray punctuation.
-    text = re.sub(
-        r"[^\x20-\x7E\n\u00C0-\u017F\u0600-\u06FF\u0750-\u077F\u2013\u2014\u2018-\u201D\u2022]",
-        "", text
-    )
+    import unicodedata
+    text = "".join(ch for ch in text if ch in ("\n", "\t") or unicodedata.category(ch) != "Cc")
     text = re.sub(r"[ \t]+", " ", text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
@@ -736,6 +734,7 @@ def _init_tracker():
 def load_processed_ids() -> tuple:
     _init_tracker()
     df = _read_tracker()
+    df = df[df["Status"].fillna("").str.split("|", n=1).str[0] == "posted"]
     return (
         set(df["Job ID"].astype(str)),
         set(df["Job URL"].astype(str)),
@@ -829,6 +828,8 @@ def push_tracker_now(message: str):
         _git("add", PROCESSED_IDS_FILE)
         if os.path.exists(JOBS_CSV_FILE):
             _git("add", JOBS_CSV_FILE)
+        if os.path.exists("jobs.csv"):
+            _git("add", "jobs.csv")
         if _git("diff", "--cached", "--quiet").returncode == 0:
             return  # nothing changed
         _git("commit", "-m", f"{message} [skip ci]")
@@ -2931,7 +2932,7 @@ def get_or_create_term(taxonomy_url: str, name: str) -> int | None:
     slug = re.sub(r"[^a-z0-9-]", "-", name.lower().strip())
     h = _wp_auth_headers()
     try:
-        r = requests.get(f"{taxonomy_url}?slug={slug}", headers=h, timeout=10, verify=False)
+        r = requests.get(f"{taxonomy_url}?slug={slug}", headers=h, timeout=10, allow_redirects=False)
         terms = r.json()
         if isinstance(terms, list) and terms:
             return terms[0]["id"]
@@ -2939,14 +2940,14 @@ def get_or_create_term(taxonomy_url: str, name: str) -> int | None:
         pass
     try:
         r = requests.post(taxonomy_url, json={"name": name, "slug": slug},
-                          headers=h, auth=(WP_USER, WP_PASSWORD), timeout=10, verify=False)
+                          headers=h, auth=(WP_USER, WP_PASSWORD), timeout=10, allow_redirects=False)
         return r.json().get("id")
     except Exception as e:
         log.error(f"Term create error '{name}': {e}")
         return None
 
 def post_job_to_wordpress(job: dict) -> tuple:
-    if not WP_USER or not WP_PASSWORD:
+    if not WP_BASE or not WP_USER or not WP_PASSWORD:
         log.warning("WP_USERNAME / WP_APP_PASSWORD not set — skipping WordPress post")
         return None, None
 
@@ -2956,16 +2957,6 @@ def post_job_to_wordpress(job: dict) -> tuple:
     description = sanitize_text(job.get("jobDescription", ""))
     if not title or not description:
         return None, None
-
-    slug = re.sub(r"[^a-z0-9-]", "-", title.lower())[:80]
-    try:
-        r = requests.get(f"{WP_JOBS_URL}?slug={slug}", headers=h, timeout=10, verify=False)
-        posts = r.json()
-        if isinstance(posts, list) and posts:
-            log.info(f"⏭ Job already on WP: {title}")
-            return posts[0]["id"], posts[0].get("link")
-    except Exception:
-        pass
 
     # All URL fields already have LinkedIn blanked at scrape time
     # (Company URL is the LinkedIn company page and IS sent — it's a
@@ -2994,10 +2985,30 @@ def post_job_to_wordpress(job: dict) -> tuple:
     application = blank_if_linkedin(application)
     co_website  = blank_if_linkedin(co_website)
 
-    is_email = bool(re.match(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$", application))
-    is_url_v = bool(re.match(r"^https?://[^\s]+$", application))
-    if not (is_email or is_url_v):
-        application = ""
+    application = application_contact(application)
+    source_url = application_contact(job.get("jobUrl"))
+    if not source_url or not application:
+        return None, None
+
+    original_title = job.get("originalTitle") or title
+    name = re.sub(r"[^a-z0-9]+", "-", original_title.lower()).strip("-")[:60].rstrip("-")
+    slug = f"{name or 'job'}-{hashlib.sha256(source_url.encode()).hexdigest()[:16]}"
+    try:
+        request_args = dict(headers=h, timeout=20, allow_redirects=False)
+        for params in ({"slug": slug}, {"search": original_title, "per_page": 30}):
+            response = requests.get(WP_JOBS_URL, params=params, **request_args)
+            if response.status_code != 200:
+                raise ValueError(f"WordPress lookup returned HTTP {response.status_code}")
+            for post in response.json():
+                meta = post.get("meta") or {}
+                previous = str(meta.get("_job_source_url") or "")
+                if post.get("status") == "publish" and (
+                    post.get("slug") == slug or previous.rstrip("/") == source_url.rstrip("/")
+                ):
+                    return post["id"], post.get("link")
+    except (requests.RequestException, ValueError, TypeError, AttributeError) as error:
+        log.error("WordPress duplicate lookup failed: %s", error)
+        return None, None
 
     # Upload logo
     attachment_id = None
@@ -3013,7 +3024,7 @@ def post_job_to_wordpress(job: dict) -> tuple:
                 up_h["Content-Disposition"] = f"attachment; filename={fn}"
                 up_h["Content-Type"] = ct
                 up_r = requests.post(WP_MEDIA_URL, headers=up_h, data=img_r.content,
-                                     auth=(WP_USER, WP_PASSWORD), timeout=20, verify=False)
+                                     auth=(WP_USER, WP_PASSWORD), timeout=20, allow_redirects=False)
                 if up_r.status_code in (200, 201):
                     attachment_id = up_r.json().get("id")
         except Exception as e:
@@ -3027,7 +3038,8 @@ def post_job_to_wordpress(job: dict) -> tuple:
 
     payload = {
         "title":          title,
-        "content":        description,
+        "content":        description + application_markup(application),
+        "slug":           slug,
         "status":         "publish",
         "featured_media": attachment_id or 0,
         "meta": {
@@ -3036,6 +3048,7 @@ def post_job_to_wordpress(job: dict) -> tuple:
             "_job_type":           job_type_s,
             "_job_description":    description,
             "_application":        application,
+            "_job_source_url":     source_url,
             "_company_url":        company_url,
             "_job_expires":        deadline,
             "_company_name":       company,
@@ -3059,9 +3072,11 @@ def post_job_to_wordpress(job: dict) -> tuple:
     for attempt in range(3):
         try:
             r = requests.post(WP_JOBS_URL, json=payload, headers=h,
-                              auth=(WP_USER, WP_PASSWORD), timeout=20, verify=False)
+                              auth=(WP_USER, WP_PASSWORD), timeout=20, allow_redirects=False)
             r.raise_for_status()
             post = r.json()
+            if post.get("status") != "publish" or not post.get("id"):
+                raise ValueError("WordPress did not confirm publication")
             log.info(f"✅ Job posted: '{title}' → WP ID {post.get('id')}")
             return post.get("id"), post.get("link")
         except Exception as e:
@@ -3250,6 +3265,141 @@ def _save_excel(jobs: list):
 #  MAIN CRAWL
 # =============================================================================
 
+def application_contact(value):
+    from urllib.parse import urlsplit, unquote
+
+    value = str(value or "").strip()
+    if value.lower().startswith("mailto:"):
+        value = unquote(value[7:].split("?", 1)[0]).strip()
+    if re.fullmatch(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w.-]+\.[A-Za-z]{2,}", value):
+        return value
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme in ("http", "https") and parsed.hostname
+                and "." in parsed.hostname and not parsed.username
+                and not re.search(r"\s", value)):
+            return value
+    except ValueError:
+        pass
+    return ""
+
+
+def application_markup(contact):
+    from html import escape
+    if contact.startswith(("https://", "http://")):
+        href, label = contact, "Open the original application page"
+    else:
+        href, label = "mailto:" + contact, "Email your application"
+    return f'<p><strong>How to apply</strong><br><a href="{escape(href, quote=True)}">{label}</a></p>'
+
+
+EMPLOYER_COUNTRY = "kh"
+EMPLOYER_FEEDS = ("SGS", "BoschGroup", "Eurofins", "AccorHotel", "SNV")
+EMPLOYER_API = "https://api.smartrecruiters.com/v1/companies"
+
+
+def employer_record(posting, country):
+    """Map an active, country-matched public employer vacancy to the existing schema."""
+    from urllib.parse import urlsplit
+    location = posting.get("location") or {}
+    if (location.get("country", "").lower() != country or not posting.get("active")
+            or posting.get("visibility") != "PUBLIC"):
+        return None
+    title = str(posting.get("name") or "").strip()
+    source = application_contact(posting.get("postingUrl"))
+    application = application_contact(posting.get("applyUrl"))
+    if not title or not source or not application:
+        return None
+    if any(urlsplit(url).hostname != "jobs.smartrecruiters.com" for url in (source, application)):
+        return None
+    sections = (posting.get("jobAd") or {}).get("sections") or {}
+    def section(name):
+        return BeautifulSoup((sections.get(name) or {}).get("text") or "", "html.parser").get_text("\n", strip=True)
+    description = "\n\n".join(filter(None, (section("jobDescription"), section("qualifications"), section("additionalInformation"))))
+    if not description:
+        return None
+    company = posting.get("company") or {}
+    record = {key: "" for _, key in _CSV_COLS}
+    record.update({
+        "jobTitle": title, "originalTitle": title,
+        "jobDescription": description, "originalDesc": description,
+        "jobType": (posting.get("typeOfEmployment") or {}).get("label", ""),
+        "jobQualifications": section("qualifications"),
+        "jobExperience": (posting.get("experienceLevel") or {}).get("label", ""),
+        "jobLocation": location.get("fullLocation") or ", ".join(filter(None, (location.get("city"), location.get("region"), country.upper()))),
+        "jobField": (posting.get("function") or {}).get("label", ""),
+        "datePosted": (posting.get("releasedDate") or "")[:10],
+        "application": application, "companyName": company.get("name", ""),
+        "companyIndustry": (posting.get("industry") or {}).get("label", ""),
+        "companyDetails": section("companyDescription"), "jobUrl": source,
+        "_jobId": make_job_id(source), "_apply_method": "employer_application_page",
+    })
+    return record
+
+
+def iter_employer_jobs(processed_ids, processed_urls):
+    """Read public employer career feeds independently of LinkedIn."""
+    since = (datetime.now() - timedelta(days=30)).date().isoformat()
+    for employer in EMPLOYER_FEEDS:
+        endpoint = f"{EMPLOYER_API}/{employer}/postings"
+        try:
+            response = requests.get(endpoint, params={"country": EMPLOYER_COUNTRY, "limit": 10}, timeout=20)
+            response.raise_for_status()
+            items = response.json().get("content", [])
+        except (requests.RequestException, ValueError, AttributeError) as error:
+            log.warning("Employer source %s unavailable: %s", employer, error)
+            continue
+        for item in items:
+            job_id = str(item.get("id") or "")
+            if not job_id.isdigit() or (item.get("releasedDate") or "")[:10] < since:
+                continue
+            try:
+                response = requests.get(f"{endpoint}/{job_id}", timeout=20)
+                response.raise_for_status()
+                job = employer_record(response.json(), EMPLOYER_COUNTRY)
+                if job and job["_jobId"] not in processed_ids and job["jobUrl"] not in processed_urls:
+                    yield job
+            except (requests.RequestException, ValueError, AttributeError, TypeError) as error:
+                log.warning("Employer vacancy %s unavailable: %s", job_id, error)
+            time.sleep(1)
+
+
+def write_jobs_csv(jobs):
+    """Write the exact 22-column export atomically, including an empty run."""
+    import csv
+    columns = [column for column, _ in _CSV_COLS]
+    temporary = "jobs.csv.tmp"
+    with open(temporary, "w", newline="", encoding="utf-8") as output:
+        writer = csv.DictWriter(output, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(_csv_record(job) for job in jobs)
+    os.replace(temporary, "jobs.csv")
+
+
+def handle_job(job, jobs, processed_ids, processed_urls):
+    if not job or not job.get("jobTitle") or not job.get("jobUrl"):
+        return False
+    job["application"] = application_contact(job.get("application"))
+    jobs.append(job)
+    write_jobs_csv(jobs)
+    job_id, url = job["_jobId"], job["jobUrl"]
+    processed_ids.add(job_id)
+    processed_urls.add(url)
+    mark_scraped(job_id, url, job["jobTitle"], job.get("companyName", ""))
+    if not job["application"]:
+        log.warning("Missing usable application method: %s", url)
+        mark_failed(job_id, "missing_application", job)
+        return False
+    wp_id, wp_url = post_job_to_wordpress(job)
+    if wp_id:
+        mark_posted(job_id, wp_id, wp_url or "", job)
+        append_job_csv(job)
+        push_tracker_now(f"Tracker: posted {job_id}")
+        return True
+    mark_failed(job_id, "wp_post_failed", job)
+    return False
+
+
 def craw():
     start_time = time.time()
     _init_tracker()
@@ -3275,67 +3425,52 @@ def craw():
     processed_ids, processed_urls = load_processed_ids()
     print(f"  Tracker loaded: {len(processed_ids)} previously processed job IDs\n")
 
-    seen_urls = set(); all_job_urls = []; seen_content = set()
+    jobs = []
+    errors = 0
+    published = 0
+    write_jobs_csv(jobs)
+    _csv_merge([])
 
-    for qi, keyword in enumerate(SEARCH_KEYWORDS):
-        label = keyword if keyword else "(all)"
-        print()
-        print(C_BLUE(f"┌─ Keyword {qi+1}/{len(SEARCH_KEYWORDS)}: '{label}' ─────────────────"))
-        new_urls = _paginate_keyword(keyword, seen_urls)
-        all_job_urls.extend(new_urls)
-        print(C_BLUE(f"└─ Found {len(new_urls)} new jobs (running total: {len(all_job_urls)})"))
-        if JOB_LIMIT and len(all_job_urls) >= JOB_LIMIT: break
+    # Secondary employer feeds run first, so a LinkedIn outage cannot block them.
+    for job in iter_employer_jobs(processed_ids, processed_urls):
+        try:
+            published += int(handle_job(job, jobs, processed_ids, processed_urls))
+        except Exception as error:
+            errors += 1
+            log.warning("Employer job failed: %s", error)
+
+    seen_urls = set()
+    all_job_urls = []
+    for keyword in SEARCH_KEYWORDS:
+        try:
+            all_job_urls.extend(_paginate_keyword(keyword, seen_urls))
+        except Exception as error:
+            errors += 1
+            log.warning("LinkedIn listing source failed: %s", error)
+        if JOB_LIMIT and len(all_job_urls) >= JOB_LIMIT:
+            break
         time.sleep(DELAY_S * 2)
-
-    if JOB_LIMIT and len(all_job_urls) > JOB_LIMIT:
+    if JOB_LIMIT:
         all_job_urls = all_job_urls[:JOB_LIMIT]
 
-    print()
-    print(C_HEADER(f"  Total unique URLs collected: {len(all_job_urls)}"))
-    print()
-
-    jobs = []; errors = 0
-    for j, url in enumerate(all_job_urls):
-        print(f"\n{C_HEADER(f'>>> Scraping job {j+1}/{len(all_job_urls)} ...')}")
-        log.info(f"URL: {url}")
+    for url in all_job_urls:
         try:
             job = scrape_job_details(url, processed_ids, processed_urls)
-            if job and job.get("jobTitle"):
-                fp = (
-                    (job.get("originalTitle") or "").lower().strip(),
-                    (job.get("companyName")   or "").lower().strip(),
-                    (job.get("jobLocation")   or "").lower().strip(),
-                )
-                if fp in seen_content:
-                    print(C_DIM(f"  ⧳  Duplicate content — skipped"))
-                else:
-                    seen_content.add(fp)
-                    jobs.append(job)
-                    print_job_verbose(job, j+1, len(all_job_urls))
-
-                    print(C_BLUE(f"\n  📤 Posting to WordPress …"))
-                    wp_id, wp_url = post_job_to_wordpress(job)
-                    if wp_id:
-                        mark_posted(job["_jobId"], wp_id, wp_url or "", job)
-                        print(C_GREEN(f"  ✅ WP ID={wp_id}  🔗 {wp_url}"))
-                        append_job_csv(job)
-                        push_tracker_now(f"Tracker: posted {job['_jobId']}")
-                    else:
-                        mark_failed(job["_jobId"], "wp_post_failed", job)
-                        print(C_RED("  ❌ WordPress post failed"))
-                        push_tracker_now(f"Tracker: failed {job['_jobId']}")
-            else:
-                print(C_RED("  ✗  No title found / skipped"))
-        except Exception as e:
+            if job:
+                published += int(handle_job(job, jobs, processed_ids, processed_urls))
+        except Exception as error:
             errors += 1
-            print(C_RED(f"  ✗  ERROR: {e}"))
-            log.warning(f"Job error: {e}")
-
+            log.warning("LinkedIn vacancy failed: %s", error)
         time.sleep(DELAY_S)
-        if len(jobs) % 50 == 0 and len(jobs) > 0:
+        if jobs and len(jobs) % 50 == 0:
             _save_excel(jobs)
 
     _save_excel(jobs)
+    write_jobs_csv(jobs)
+    push_tracker_now("Persist job CSV and publication tracker")
+    log.info("Run result: scraped=%d published=%d errors=%d", len(jobs), published, errors)
+    if jobs and not published and any(job.get("application") for job in jobs):
+        raise SystemExit("No eligible vacancy was confirmed published; inspect WordPress errors")
 
     mins = round((time.time() - start_time) / 60, 1)
     print()
@@ -3431,8 +3566,7 @@ def _csv_clean(value, is_url=False):
 
 def _csv_record(job):
     rec = {col: _csv_clean(job.get(key, ""), is_url=(col in _CSV_URL_COLS)) for col, key in _CSV_COLS}
-    if not rec["Date Posted"]:
-        rec["Date Posted"] = _dt_mod.datetime.now().strftime("%Y-%m-%d")
+    rec["Application"] = application_contact(job.get("application"))
     return rec
 
 def _csv_merge(records):
