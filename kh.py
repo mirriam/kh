@@ -385,6 +385,8 @@ def clean_output(text: str) -> str:
 # =============================================================================
 
 def mistral_generate(prompt: str, max_tokens: int = 400, temperature: float = 0.7) -> str:
+    if getattr(mistral_generate, '_unavailable', False):
+        return ""
     if not MISTRAL_API_KEY:
         log.warning("MISTRAL_API_KEY not set — skipping paraphrase")
         return ""
@@ -403,6 +405,10 @@ def mistral_generate(prompt: str, max_tokens: int = 400, temperature: float = 0.
             },
             timeout=30,
         )
+        if response.status_code in (401, 402, 403, 429):
+            mistral_generate._unavailable = True
+            log.warning("Mistral unavailable (HTTP %s); using original vacancy text for this run", response.status_code)
+            return ""
         response.raise_for_status()
         return response.json()["choices"][0]["message"]["content"].strip()
     except Exception as e:
